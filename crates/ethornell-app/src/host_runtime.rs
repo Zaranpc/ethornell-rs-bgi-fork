@@ -255,6 +255,8 @@ pub struct HostRuntime {
     renderer: Option<Renderer<'static>>,
     textures: BTreeMap<String, CachedGraphTexture>,
     presenter: frame_presenter::GpuPresenter,
+    #[cfg(target_os = "android")]
+    retained: Option<(Vec<ethornell_render::RenderCommand>, u64, (i32, i32), u64)>,
     font: FontArc,
     font_fallback: FontFallback,
     audio: Option<AudioSystem>,
@@ -394,6 +396,8 @@ impl HostRuntime {
             renderer: None,
             textures: BTreeMap::new(),
             presenter: frame_presenter::GpuPresenter::default(),
+            #[cfg(target_os = "android")]
+            retained: None,
             font,
             font_fallback,
             audio,
@@ -621,6 +625,8 @@ impl HostRuntime {
         })?;
         self.generation = generation;
         self.presenter = frame_presenter::GpuPresenter::default();
+        #[cfg(target_os = "android")]
+        { self.retained = None; }
         Ok(())
     }
     pub fn detach_surface(&mut self, generation: u64) -> Result<()> {
@@ -911,14 +917,38 @@ impl HostRuntime {
             renderer, &mut self.runtime.api, &mut self.textures, &mut self.presenter,
         )?;
         let changed = commands.is_some();
-        if let Some(commands) = commands {
-            renderer.submit(&commands);
+        #[cfg(not(target_os = "android"))]
+        let redraw = true;
+        #[cfg(target_os = "android")]
+        let redraw = {
+            // Android keeps the last buffer visible. Continue driving audio, VM and
+            // input every tick and retry periodically even after a lost surface.
+            let api = &self.runtime.api;
+            let size = (api.screen_width, api.screen_height);
+            let rev = api.next_graph_image_revision;
+            let retry = self.retained.as_ref().is_none_or(|r| now.saturating_sub(r.3) >= 200_000_000);
+            if let Some(list) = commands.as_ref() {
+                retry || self.retained.as_ref().is_none_or(|r| r.1 != rev || r.2 != size || r.0 != *list)
+            } else { retry }
+        };
+        if redraw {
+            if let Some(commands) = commands {
+                renderer.submit(&commands);
+                #[cfg(target_os = "android")]
+                {
+                    let api = &self.runtime.api;
+                    self.retained = Some((commands, api.next_graph_image_revision, (api.screen_width, api.screen_height), now));
+                }
+            } else {
+                #[cfg(target_os = "android")]
+                if let Some(r) = self.retained.as_mut() { r.3 = now; }
+            }
         }
-        self.runtime.api.performance_profile.end(changed);
+        self.runtime.api.performance_profile.end(changed && redraw);
         #[cfg(target_os = "vita")]
         let render_start = Instant::now();
         set_step_phase("step.render");
-        renderer.render()?;
+        if redraw { renderer.render()?; }
         #[cfg(target_os = "vita")]
         if update_start.elapsed() >= Duration::from_millis(80)
             && (self.last_slow_frame_log == 0

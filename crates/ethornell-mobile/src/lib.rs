@@ -126,7 +126,10 @@ fn init_engine_log(user_root: &str) {
         let _ = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(|| EngineLogWriter)
-            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+            // Keep host lifecycle and slow-frame diagnostics, not every bitmap operation.
+            .with_env_filter(tracing_subscriber::EnvFilter::new(if cfg!(target_os = "android") {
+                "warn,ethornell_mobile=info"
+            } else { "info" }))
             .try_init();
     });
 }

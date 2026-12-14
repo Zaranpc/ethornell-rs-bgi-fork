@@ -155,17 +155,14 @@ impl Vm {
         slot: i32,
     ) -> Result<[u8; 64], i32> {
         let path = self.config_slot_path(api, slot);
-        let Some(bytes) = api.read_user_file_bytes(&path) else {
-            return Err(1);
-        };
-        if bytes.is_empty() {
+        let mut header = [0u8; 64];
+        let len = api.read_user_file_prefix(&path, &mut header).ok_or(1)?;
+        if len == 0 {
             return Err(1);
         }
-        if bytes.len() != 64 + self.global_size {
+        if len != 64 + self.global_size {
             return Err(2);
         }
-        let mut header = [0u8; 64];
-        header.copy_from_slice(&bytes[..64]);
         Ok(header)
     }
 
@@ -985,6 +982,33 @@ use std::collections::BTreeMap;
         fn read_user_file_bytes(&mut self, path: &str) -> Option<Vec<u8>> {
             self.files.get(path).cloned()
         }
+    }
+
+    #[test]
+    fn config_slot_header_requests_only_prefix_and_checks_total_length() {
+        struct PrefixApi(Option<usize>);
+        impl SysApi for PrefixApi {
+            fn call_sys(&mut self, _: &mut crate::NativeCallFrame) -> VmResult<crate::Value> {
+                unreachable!()
+            }
+            fn read_user_file_bytes(&mut self, _: &str) -> Option<Vec<u8>> {
+                panic!("header scan must not request the payload")
+            }
+            fn read_user_file_prefix(&mut self, path: &str, prefix: &mut [u8]) -> Option<usize> {
+                assert_eq!(path, "BGI0001.cad");
+                assert_eq!(prefix.len(), 64);
+                let len = self.0?;
+                prefix[..len.min(64)].fill(42);
+                Some(len)
+            }
+        }
+        let mut vm = Vm::new();
+        assert!(vm.allocate_global_config(0));
+        let len = 64 + vm.global_size;
+        for (size, status) in [(None, 1), (Some(0), 1), (Some(63), 2), (Some(len + 1), 2)] {
+            assert_eq!(vm.read_config_slot_header(&mut PrefixApi(size), 1), Err(status));
+        }
+        assert_eq!(vm.read_config_slot_header(&mut PrefixApi(Some(len)), 1), Ok([42; 64]));
     }
 
     #[test]

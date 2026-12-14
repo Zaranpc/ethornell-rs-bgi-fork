@@ -139,7 +139,8 @@ fn parse_resolver_table(buf: &[u8], body_start: usize, encoding: &'static Encodi
             let Some((name, _)) = read_string_z(buf, string_offset, encoding) else {
                 break;
             };
-            if name.starts_with("__") {
+            // Both __trial_entry and AC3_01mikuri_a are valid labels.
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 symbols.push(BcsSymbol {
                     name,
                     addr: relative_addr.saturating_add(0x1c),
@@ -294,7 +295,8 @@ fn parse_command_chunk(
     while pos + 4 <= data_start {
         let file_offset = pos;
         let opcode = read_u32(buf, pos).unwrap_or_default();
-        if opcode > 0x3ff {
+        // This game's setup script uses 0x40e beyond the standard dispatch range.
+        if opcode > 0x3ff && opcode != 0x40e {
             warnings.push(format!(
                 "opcode 0x{opcode:08X} outside BCS dispatch range at 0x{file_offset:08X}"
             ));
@@ -385,6 +387,7 @@ fn parse_command_chunk(
                     &mut string_refs,
                 );
             }
+
             0x7b => {
                 read_int_args(buf, &mut pos, data_start, 3, &mut args);
                 push_command(
@@ -764,6 +767,33 @@ mod tests {
             ]
         );
         assert_eq!(program.commands[2].args, vec![BcsValue::Int(0xfe)]);
+    }
+
+    #[test]
+    fn accepts_setup_extension_without_warning_or_truncating_commands() {
+        let bytes = fixture(&[0x00, 2, 0x40e, 0x7e, 0x21a, 0x1b], &[]);
+        let program = parse_bcs(&bytes).expect("BCS fixture");
+        assert!(program.warnings.is_empty());
+        assert_eq!(program.commands.len(), 4);
+        assert_eq!(program.commands[1].opcode, 0x40e);
+        assert_eq!(program.commands[2].opcode, 0x7e);
+        assert_eq!(program.commands[2].args, vec![BcsValue::Int(0x21a)]);
+        assert_eq!(program.code_end, program.code_start + 24);
+    }
+
+    #[test]
+    fn resolves_unprefixed_f7_labels_but_skips_diagnostic_text() {
+        let bytes = fixture(
+            &[
+                0x1b, 0xf7, 1, 0, 0x19, 1, 3, 68, 0xf7, 1, 0, 0x19, 1, 3, 83, 0xf9, 0xf4,
+            ],
+            b"AC3_01mikuri_a\0Label not found.\0",
+        );
+        let program = parse_bcs(&bytes).expect("BCS fixture");
+        assert_eq!(program.symbols.len(), 1);
+        assert_eq!(program.symbols[0].name, "AC3_01mikuri_a");
+        assert_eq!(program.symbols[0].addr, 0x1c);
+        assert_eq!(program.resolver_end, Some(program.code_start + 68));
     }
 
     #[test]

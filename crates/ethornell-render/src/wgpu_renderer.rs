@@ -3,7 +3,7 @@ use ab_glyph::Font;
 use ab_glyph::FontArc;
 use ethornell_core::{EthornellError, NativeBlendPath, Result, classify_native_blend};
 use ethornell_image::DecodedImage;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[cfg(feature = "desktop-window")]
 use winit::window::Window;
 
@@ -182,6 +182,73 @@ fn native_pipeline_kind(blend_mode: i32, opacity: f32, texture_opaque: bool) -> 
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct BatchState {
+    texture: TextureId,
+    scissor: (u32, u32, u32, u32),
+    pipeline: NativePipelineKind,
+    linear: bool,
+    // Other opacity values are already per-vertex, not pass state.
+    blend_constant: Option<f32>,
+}
+
+fn append_batch(
+    batches: &mut Vec<(BatchState, std::ops::Range<u32>)>,
+    state: BatchState,
+    vertices: std::ops::Range<u32>,
+) {
+    // Triangle lists can concatenate adjacent quads without changing painter order.
+    if let Some((previous, range)) = batches.last_mut()
+        && *previous == state
+        && range.end == vertices.start
+    {
+        range.end = vertices.end;
+    } else {
+        batches.push((state, vertices));
+    }
+}
+
+struct CachedText {
+    handle: TextureHandle,
+    last_frame: u64,
+}
+
+// Keep labels across brief menu changes without pinning a dialogue history.
+const IDLE_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const IDLE_TEXT_COUNT: usize = 128;
+const IDLE_TEXT_FRAMES: u64 = 30;
+
+fn prune_text_cache(
+    cache: &mut BTreeMap<TextCacheKey, CachedText>,
+    frame: u64,
+    mut release: impl FnMut(TextureId),
+) {
+    let mut bytes = 0usize;
+    let mut count = 0;
+    cache.retain(|key, entry| {
+        if entry.last_frame == frame {
+            return true;
+        }
+        let handle = &entry.handle;
+        let cost = (handle.width as usize)
+            .saturating_mul(handle.height as usize)
+            .saturating_mul(4)
+            .saturating_add(key.text.capacity())
+            .saturating_add(std::mem::size_of_val(key.styles.as_slice()));
+        if frame.wrapping_sub(entry.last_frame) <= IDLE_TEXT_FRAMES
+            && count < IDLE_TEXT_COUNT
+            && cost <= IDLE_TEXT_BYTES - bytes
+        {
+            count += 1;
+            bytes += cost;
+            true
+        } else {
+            release(handle.id);
+            false
+        }
+    });
+}
+
 pub struct Renderer<'w> {
     /// The adapter's driver description (wgpu `AdapterInfo::name`).
     adapter_name: String,
@@ -201,7 +268,8 @@ pub struct Renderer<'w> {
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     textures: BTreeMap<TextureId, TextureRecord>,
-    text_cache: BTreeMap<TextCacheKey, TextureHandle>,
+    text_cache: BTreeMap<TextCacheKey, CachedText>,
+    text_frame: u64,
     next_texture_id: TextureId,
     commands: Vec<RenderCommand>,
     font: FontArc,
@@ -433,6 +501,7 @@ impl<'w> Renderer<'w> {
             nearest_sampler,
             textures: BTreeMap::new(),
             text_cache: BTreeMap::new(),
+            text_frame: 0,
             next_texture_id: 1,
             commands: Vec::new(),
             font,
@@ -692,7 +761,7 @@ impl<'w> Renderer<'w> {
 
     pub fn remove_texture(&mut self, texture: TextureId) {
         self.textures.remove(&texture);
-        self.text_cache.retain(|_, handle| handle.id != texture);
+        self.text_cache.retain(|_, entry| entry.handle.id != texture);
     }
 
     fn validate_texture_size(&self, image: &DecodedImage) -> Result<()> {
@@ -861,7 +930,8 @@ impl<'w> Renderer<'w> {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut draw_items = Vec::new();
         let mut frame_vertices = Vec::<Vertex>::new();
-        let mut active_text_keys = BTreeSet::new();
+        self.text_frame = self.text_frame.wrapping_add(1);
+        let text_frame = self.text_frame;
         let mut draw_commands: Vec<_> = self
             .commands
             .iter()
@@ -945,9 +1015,9 @@ impl<'w> Renderer<'w> {
                     ..
                 } => {
                     let key = TextCacheKey::new(&text, size, line_height, color, &styles, glow);
-                    active_text_keys.insert(key.clone());
-                    let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
-                        handle
+                    let handle = if let Some(entry) = self.text_cache.get_mut(&key) {
+                        entry.last_frame = text_frame;
+                        entry.handle.clone()
                     } else {
                         self.font_fallback.require_coverage(&self.font, &text)?;
                         let mut image = rasterize_text_with_cache(
@@ -964,7 +1034,10 @@ impl<'w> Renderer<'w> {
                             image = apply_text_glow(&image, glow);
                         }
                         let handle = self.insert_rgba(&image)?;
-                        self.text_cache.insert(key, handle.clone());
+                        self.text_cache.insert(key, CachedText {
+                            handle: handle.clone(),
+                            last_frame: text_frame,
+                        });
                         handle
                     };
                     (
@@ -1003,7 +1076,7 @@ impl<'w> Renderer<'w> {
                 self.virtual_width,
                 self.virtual_height,
             ])) {
-                Some(scissor) => Some(scissor),
+                Some(scissor) => scissor,
                 None => continue,
             };
             let texture_opaque = self
@@ -1050,27 +1123,20 @@ impl<'w> Renderer<'w> {
             let vertex_start = frame_vertices.len() as u32;
             frame_vertices.extend_from_slice(&vertices);
             let vertex_range = vertex_start..vertex_start + vertices.len() as u32;
-            draw_items.push((
+            let state = BatchState {
                 texture,
-                vertex_range,
                 scissor,
-                pipeline_kind,
-                opacity,
-                linear_sampling,
-            ));
+                pipeline: pipeline_kind,
+                linear: linear_sampling,
+                blend_constant: (pipeline_kind == NativePipelineKind::ConstantInterpolation)
+                    .then_some(opacity.clamp(0.0, 1.0)),
+            };
+            append_batch(&mut draw_items, state, vertex_range);
         }
 
-        let stale_text_keys = self
-            .text_cache
-            .keys()
-            .filter(|key| !active_text_keys.contains(*key))
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in stale_text_keys {
-            if let Some(handle) = self.text_cache.remove(&key) {
-                self.textures.remove(&handle.id);
-            }
-        }
+        prune_text_cache(&mut self.text_cache, text_frame, |id| {
+            self.textures.remove(&id);
+        });
 
         // The target renderer preserves the submitted composition order, but it
         // does not require one host GPU allocation per sprite.  Keep all quads
@@ -1110,10 +1176,12 @@ impl<'w> Renderer<'w> {
             if let Some(vertex_buffer) = frame_vertex_buffer.as_ref() {
                 pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             }
-            for (texture, vertex_range, scissor, pipeline_kind, opacity, linear_sampling) in
-                &draw_items
-            {
-                let pipeline = match pipeline_kind {
+            let mut previous: Option<BatchState> = None;
+            for &(state, ref vertex_range) in &draw_items {
+                let Some(record) = self.textures.get(&state.texture) else {
+                    continue;
+                };
+                let pipeline = match state.pipeline {
                     NativePipelineKind::Replace => &self.replace_pipeline,
                     NativePipelineKind::Additive => &self.additive_pipeline,
                     NativePipelineKind::Subtractive => &self.subtractive_pipeline,
@@ -1122,9 +1190,11 @@ impl<'w> Renderer<'w> {
                         &self.constant_interpolation_pipeline
                     }
                 };
-                pass.set_pipeline(pipeline);
-                if *pipeline_kind == NativePipelineKind::ConstantInterpolation {
-                    let factor = f64::from(opacity.clamp(0.0, 1.0));
+                if previous.is_none_or(|p| p.pipeline != state.pipeline) {
+                    pass.set_pipeline(pipeline);
+                }
+                if let Some(opacity) = state.blend_constant {
+                    let factor = f64::from(opacity);
                     pass.set_blend_constant(wgpu::Color {
                         r: factor,
                         g: factor,
@@ -1132,20 +1202,18 @@ impl<'w> Renderer<'w> {
                         a: factor,
                     });
                 }
-                if let Some((x, y, width, height)) = scissor {
-                    pass.set_scissor_rect(*x, *y, *width, *height);
+                if previous.is_none_or(|p| p.scissor != state.scissor) {
+                    let (x, y, width, height) = state.scissor;
+                    pass.set_scissor_rect(x, y, width, height);
+                }
+                let bind_group = if state.linear {
+                    &record.linear_bind_group
                 } else {
-                    pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
-                }
-                if let Some(record) = self.textures.get(texture) {
-                    let bind_group = if *linear_sampling {
-                        &record.linear_bind_group
-                    } else {
-                        &record.nearest_bind_group
-                    };
-                    pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw(vertex_range.clone(), 0..1);
-                }
+                    &record.nearest_bind_group
+                };
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.draw(vertex_range.clone(), 0..1);
+                previous = Some(state);
             }
         }
         self.queue.submit(Some(encoder.finish()));
@@ -1179,6 +1247,57 @@ fn gamma_space_surface_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureF
         .find(|format| !format.is_srgb())
         .unwrap_or(formats[0])
 }
+#[cfg(test)]
+mod compositor_tests {
+    use super::*;
+
+    #[test]
+    fn batches_only_adjacent_quads_with_matching_gpu_state() {
+        let base = BatchState {
+            texture: 1,
+            scissor: (0, 0, 100, 100),
+            pipeline: NativePipelineKind::ConstantInterpolation,
+            linear: true,
+            blend_constant: Some(0.5),
+        };
+        for different in [
+            BatchState { texture: 2, ..base },
+            BatchState { linear: false, ..base },
+            BatchState { scissor: (0, 0, 10, 10), ..base },
+            BatchState { pipeline: NativePipelineKind::Alpha, ..base },
+            BatchState { blend_constant: Some(0.25), ..base },
+        ] {
+            let mut batches = Vec::new();
+            append_batch(&mut batches, base, 0..6);
+            append_batch(&mut batches, base, 6..12);
+            append_batch(&mut batches, different, 12..18);
+            append_batch(&mut batches, base, 18..24);
+            assert_eq!(batches.len(), 3);
+            assert_eq!(batches[0].1, 0..12);
+            assert_eq!(batches[2].1, 18..24);
+        }
+    }
+
+    #[test]
+    fn idle_textures_expire_and_cannot_evict_active_text() {
+        let mut cache = BTreeMap::new();
+        let frame = IDLE_TEXT_FRAMES + 2;
+        for (id, last_frame, width) in [(1, 1, 8), (2, frame - 1, 8), (3, frame - 1, 4096), (4, frame, 4096)] {
+            let key = TextCacheKey::new(&id.to_string(), 16.0, None, [1.0; 4], &[], None);
+            cache.insert(key, CachedText {
+                handle: TextureHandle { id, width, height: 1024 },
+                last_frame,
+            });
+        }
+        let mut released = Vec::new();
+        prune_text_cache(&mut cache, frame, |id| released.push(id));
+        assert_eq!(released, [1, 3]);
+        assert_eq!(cache.len(), 2);
+        prune_text_cache(&mut cache, frame + IDLE_TEXT_FRAMES + 1, |_| {});
+        assert!(cache.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod native_blend_tests {
     use super::{NativePipelineKind, native_pipeline_kind};

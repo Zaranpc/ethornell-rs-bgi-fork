@@ -77,16 +77,12 @@ impl Vm {
                             "compact BP frame adjustment outside owned data region".into(),
                         )
                     })?;
-                // Native 0x488370 directly changes SP without initializing memory.
-                // The portable runtime deliberately initializes newly exposed
-                // frame bytes, consistently with store_base; malformed changes
-                // fail before touching SP or another thread's reservation.
+                // Native 0x488370 moves SP without zeroing reused frame bytes.
+                // Episode returns a pointer into its frame; title consumes the
+                // name after growing a new frame over the same region.
                 if next > self.mem_ptr {
                     let ptr = FRAME_SEGMENT | self.mem_ptr;
-                    let size = (next - self.mem_ptr) as usize;
-                    let range = self.resolve_write_range(ptr, size)?;
-                    self.memory[range].fill(0);
-                    self.clear_shadow_values(ptr, size);
+                    self.resolve_write_range(ptr, (next - self.mem_ptr) as usize)?;
                 }
                 self.mem_ptr = next;
             }
@@ -208,6 +204,18 @@ mod tests {
         assert_eq!(vm.mem_ptr, 0);
         assert!(exec(&mut vm, &[0x12, 0x7f]).is_err());
         assert_eq!(vm.mem_ptr, 0);
+    }
+
+    #[test]
+    fn compact_frame_reuse_preserves_returned_string() {
+        let mut vm = Vm::new();
+        let ptr = FRAME_SEGMENT | 4;
+        exec(&mut vm, &[0x12, 32]).unwrap();
+        vm.write_raw_c_string_bytes(ptr, b"route_02").unwrap();
+        exec(&mut vm, &[0x12, 0x60]).unwrap();
+        assert_eq!(vm.mem_ptr, 0);
+        exec(&mut vm, &[0x12, 24]).unwrap();
+        assert_eq!(vm.value_as_string_lossy(Value::Ptr(ptr)).unwrap(), "route_02");
     }
 
     #[test]

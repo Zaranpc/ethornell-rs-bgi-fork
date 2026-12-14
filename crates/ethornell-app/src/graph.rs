@@ -511,19 +511,21 @@ pub(crate) fn crop_decoded_image(image: &DecodedImage, region: RuntimeClipRect) 
     let y = region.y.max(0.0) as u32;
     let width = (region.width.max(0.0) as u32).min(image.width.saturating_sub(x));
     let height = (region.height.max(0.0) as u32).min(image.height.saturating_sub(y));
-    let mut cropped = DecodedImage {
-        width,
-        height,
-        rgba: vec![0; width as usize * height as usize * 4],
-    };
-    for row in 0..height as usize {
-        let src_start = ((y as usize + row) * image.width as usize + x as usize) * 4;
-        let dst_start = row * width as usize * 4;
-        let byte_len = width as usize * 4;
-        cropped.rgba[dst_start..dst_start + byte_len]
-            .copy_from_slice(&image.rgba[src_start..src_start + byte_len]);
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    if width != 0 && height != 0 {
+        let stride = image.width as usize * 4;
+        let row_len = width as usize * 4;
+        let start = y as usize * stride + x as usize * 4;
+        if width == image.width {
+            rgba.extend_from_slice(&image.rgba[start..start + row_len * height as usize]);
+        } else {
+            for row in 0..height as usize {
+                let offset = start + row * stride;
+                rgba.extend_from_slice(&image.rgba[offset..offset + row_len]);
+            }
+        }
     }
-    cropped
+    DecodedImage { width, height, rgba }
 }
 
 fn legacy_mask_luminance_fallback() -> bool {

@@ -704,6 +704,14 @@ pub trait SysApi {
         None
     }
 
+    /// Fill up to `prefix.len()` bytes and return the full length of the same file.
+    fn read_user_file_prefix(&mut self, path: &str, prefix: &mut [u8]) -> Option<usize> {
+        let bytes = self.read_user_file_bytes(path)?;
+        let n = prefix.len().min(bytes.len());
+        prefix[..n].copy_from_slice(&bytes[..n]);
+        Some(bytes.len())
+    }
+
     fn enumerate_user_files(
         &mut self,
         _pattern: &str,

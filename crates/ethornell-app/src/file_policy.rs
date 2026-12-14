@@ -707,13 +707,16 @@ impl FilePolicy {
                 Err(error) => return Err(error),
             }
         };
-        if file.metadata()?.len() > limit {
+        let len = file.metadata()?.len();
+        if len > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "loose file budget exceeded",
             ));
         }
-        let mut bytes = Vec::new();
+        // Avoid repeated growth for loose thumbnails, but cap speculative
+        // allocation for large or sparse resources. Keep the live read bound.
+        let mut bytes = Vec::with_capacity((len + 1).min(1024 * 1024) as usize);
         file.take(limit + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {
             return Err(io::Error::new(
@@ -910,30 +913,37 @@ impl FilePolicy {
         dir.sync_all()
     }
     #[cfg(fd_policy)]
-    pub fn read_user(&self, name: &str) -> io::Result<Vec<u8>> {
-        use std::{
-            io::Read,
-            os::fd::{AsRawFd, FromRawFd},
-        };
-        let (dir, name) = self.parent(name, false)?;
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+    fn open_user_read(&self, name: &str) -> io::Result<(std::fs::File, usize)> {
+        let normalized = user_data_alias(name);
+        if normalized.starts_with("bgi-resource/") {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        if !file.metadata()?.is_file() || file.metadata()?.len() > 64 * 1024 * 1024 {
+        // Reuse the session's directory spellings, never file contents. Each hit
+        // still opens a live regular file beneath the held private root.
+        let name = normalized.strip_prefix("bgi-user/").unwrap_or(&normalized);
+        let file = self.open_relative(&self.user_dir, name, false)?;
+        let len = file.metadata()?.len();
+        if len > 64 * 1024 * 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "user file budget exceeded",
             ));
         }
-        let mut bytes = Vec::new();
+        Ok((file, len as usize))
+    }
+
+    pub(crate) fn read_user_prefix(&self, name: &str, prefix: &mut [u8]) -> io::Result<usize> {
+        use std::io::Read;
+        let (mut file, len) = self.open_user_read(name)?;
+        let n = prefix.len().min(len);
+        file.read_exact(&mut prefix[..n])?;
+        Ok(len)
+    }
+
+    pub fn read_user(&self, name: &str) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        let (file, len) = self.open_user_read(name)?;
+        let mut bytes = Vec::with_capacity((len + 1).min(1024 * 1024));
         file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > 64 * 1024 * 1024 {
             return Err(io::Error::new(
@@ -1225,6 +1235,58 @@ mod tests {
             }
             assert!(api.disk_file_exists("bgi-resource/UserData/present.SUD"));
         });
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn indexed_save_reads_share_listings_but_not_payloads_or_sessions() {
+        let (base, policy) = roots("read-index");
+        let (other_base, other) = roots("read-index-other");
+        let slot = "bgi-resource/UserData/Slot.sud";
+        let alias = "bgi-user\\userdata/slot.SUD";
+        let moved = "bgi-user/UserData/Moved.sud";
+        policy.atomic_write(slot, b"first").unwrap();
+        other.atomic_write(slot, b"other").unwrap();
+        for _ in 0..3 {
+            assert_eq!(policy.read_user(alias).unwrap(), b"first");
+            assert_eq!(policy.read_user(moved).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        {
+            let index = policy.user_index.lock().unwrap();
+            assert_eq!((index.listings, index.walks), (2, 3));
+        }
+        let writer = policy.clone();
+        writer.atomic_write(slot, b"second").unwrap();
+        assert_eq!(policy.read_user(alias).unwrap(), b"second");
+        writer.rename(slot, moved).unwrap();
+        assert!(policy.read_user(alias).is_err());
+        assert_eq!(policy.read_user(moved).unwrap(), b"second");
+        writer.delete(moved).unwrap();
+        assert!(policy.read_user(moved).is_err());
+        assert_eq!(other.read_user(alias).unwrap(), b"other");
+        std::fs::remove_dir_all(base).unwrap();
+        std::fs::remove_dir_all(other_base).unwrap();
+    }
+
+    #[test]
+    fn save_prefix_uses_private_live_descriptor_and_enforces_full_size_budget() {
+        use std::os::unix::fs::symlink;
+        let (base, policy) = roots("read-prefix");
+        let slot = "bgi-resource/UserData/Slot.cad";
+        let path = policy.user.join("UserData/Slot.cad");
+        let outside = policy.resource.join("original");
+        std::fs::write(&outside, b"original").unwrap();
+        policy.atomic_write(slot, &[7; 4096]).unwrap();
+        let mut header = [0; 64];
+        assert_eq!(policy.read_user_prefix(slot, &mut header).unwrap(), 4096);
+        assert_eq!(header, [7; 64]);
+        assert!(policy.read_user_prefix("bgi-resource/original", &mut header).is_err());
+        std::fs::File::create(&path).unwrap().set_len(64 * 1024 * 1024 + 1).unwrap();
+        assert!(policy.read_user_prefix(slot, &mut header).is_err());
+        std::fs::remove_file(&path).unwrap();
+        symlink(outside, path).unwrap();
+        assert!(policy.read_user_prefix(slot, &mut header).is_err());
+        assert!(policy.read_user(slot).is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
 

@@ -299,6 +299,7 @@ impl Vm {
         self.memory[range].copy_from_slice(&bytes);
         self.clear_shadow_values(destination, bytes.len());
         self.scenario_loaded_file_preprocess(&file, destination, &bytes)?;
+        api.note_scenario_file(&file, &bytes);
         tracing::info!(?archive, file, size = bytes.len(), "Sys80_30_ReadFileBytes");
         Ok(Value::Int(bytes.len() as i32))
     }

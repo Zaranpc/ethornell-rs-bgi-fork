@@ -107,6 +107,8 @@ mod text_layout;
 mod timeline;
 mod timing;
 mod title;
+#[cfg(any(target_os = "android", test))]
+mod ui_preload;
 mod user_files;
 use animation::{GraphAnimationRegistry, LayerAnimationSystem};
 use audio_runtime::{
@@ -1166,12 +1168,14 @@ struct RuntimeTraceApi {
     deferred_backf_objects: Vec<i32>,
     defer_mode5_resync: bool,
     deferred_mode5_objects: Vec<i32>,
-    #[cfg(target_os = "vita")]
+    #[cfg(any(target_os = "vita", target_os = "android"))]
     immutable_archive_image_keys: BTreeSet<String>,
-    #[cfg(target_os = "vita")]
+    #[cfg(any(target_os = "vita", target_os = "android"))]
     decoded_image_lru: VecDeque<(String, DecodedImage, i32, Option<[i32; 2]>)>,
-    #[cfg(target_os = "vita")]
+    #[cfg(any(target_os = "vita", target_os = "android"))]
     decoded_image_lru_bytes: usize,
+    #[cfg(target_os = "android")]
+    ui_preload: ui_preload::Preloader,
     native_projection_mips: BTreeMap<i32, native_projected_source::ProjectionMipCache>,
     native_mode6_rasters: BTreeMap<i32, native_sprite_perspective::Mode6Raster>,
     native_vm_effect_bindings: BTreeMap<i32, [(i32, u64); 2]>,
@@ -1677,12 +1681,14 @@ impl RuntimeTraceApi {
             deferred_backf_objects: Vec::new(),
             defer_mode5_resync: false,
             deferred_mode5_objects: Vec::new(),
-            #[cfg(target_os = "vita")]
+            #[cfg(any(target_os = "vita", target_os = "android"))]
             immutable_archive_image_keys: BTreeSet::new(),
-            #[cfg(target_os = "vita")]
+            #[cfg(any(target_os = "vita", target_os = "android"))]
             decoded_image_lru: VecDeque::new(),
-            #[cfg(target_os = "vita")]
+            #[cfg(any(target_os = "vita", target_os = "android"))]
             decoded_image_lru_bytes: 0,
+            #[cfg(target_os = "android")]
+            ui_preload: ui_preload::Preloader::default(),
             native_projection_mips: BTreeMap::new(),
             native_mode6_rasters: BTreeMap::new(),
             native_vm_effect_bindings: BTreeMap::new(),
@@ -1818,6 +1824,7 @@ impl RuntimeTraceApi {
             message_caret: None,
             pending_scenario_bootstrap: None,
             scenario_playback: None,
+
             scenario_input_latched: false,
             scenario_auto_mode: false,
             scenario_skip_mode: false,
@@ -2056,16 +2063,16 @@ impl RuntimeTraceApi {
             return 0;
         };
         let bytes = image.rgba.len();
-        #[cfg(target_os = "vita")]
+        #[cfg(any(target_os = "vita", target_os = "android"))]
         if self.stash_decoded_image_lru(key, image) {
             return 0;
         }
         bytes
     }
 
-    #[cfg(target_os = "vita")]
+    #[cfg(any(target_os = "vita", target_os = "android"))]
     fn stash_decoded_image_lru(&mut self, key: &str, image: DecodedImage) -> bool {
-        const MAX_LRU_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_LRU_BYTES: usize = if cfg!(target_os = "android") { 48 * 1024 * 1024 } else { 64 * 1024 * 1024 };
         const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 
         if !self.immutable_archive_image_keys.remove(key) {
@@ -2076,7 +2083,7 @@ impl RuntimeTraceApi {
             return false;
         }
         self.remove_from_decoded_image_lru(key);
-        while self.decoded_image_lru_bytes.saturating_add(bytes) > MAX_LRU_BYTES {
+        while self.decoded_image_lru_bytes.saturating_add(bytes) > MAX_LRU_BYTES || (cfg!(target_os = "android") && self.decoded_image_lru.len() >= 128) {
             let Some((_, evicted, _, _)) = self.decoded_image_lru.pop_front() else {
                 break;
             };
@@ -2092,7 +2099,7 @@ impl RuntimeTraceApi {
         true
     }
 
-    #[cfg(target_os = "vita")]
+    #[cfg(any(target_os = "vita", target_os = "android"))]
     fn remove_from_decoded_image_lru(&mut self, key: &str) {
         if let Some(pos) = self.decoded_image_lru.iter().position(|(k, ..)| k == key) {
             if let Some((_, evicted, _, _)) = self.decoded_image_lru.remove(pos) {
@@ -2103,7 +2110,7 @@ impl RuntimeTraceApi {
         }
     }
 
-    #[cfg(target_os = "vita")]
+    #[cfg(any(target_os = "vita", target_os = "android"))]
     fn take_from_decoded_image_lru(
         &mut self,
         key: &str,
@@ -2300,7 +2307,7 @@ impl RuntimeTraceApi {
             self.image_sweep_countdown = 0;
         }
         self.lazy_graph_images.remove(&key);
-        #[cfg(target_os = "vita")]
+        #[cfg(any(target_os = "vita", target_os = "android"))]
         {
             self.immutable_archive_image_keys.remove(&key);
             self.remove_from_decoded_image_lru(&key);
@@ -3235,11 +3242,24 @@ impl RuntimeTraceApi {
             trace_graph!(self, "load image #{target_id:?} {key} (cached)");
             return true;
         }
-        #[cfg(target_os = "vita")]
+        #[cfg(any(target_os = "vita", target_os = "android"))]
         if self.graph_bitmap_unblend_color == 0 && !resource_name.contains('/') {
-            if let Some((image, native_bitmap_format, auxiliary_pair)) =
-                self.take_from_decoded_image_lru(&key)
-            {
+            let cached = self.take_from_decoded_image_lru(&key);
+            #[cfg(target_os = "android")]
+            let cached = if ui_preload::eligible(archive_name, resource_name) {
+                let cached = cached.or_else(|| {
+                    self.ui_preload.take(&self.manager, archive_name, resource_name)
+                });
+                self.ui_preload.predict(&self.manager, archive_name, resource_name, |candidate| {
+                    !self.graph_images.contains_key(candidate)
+                        && !self.lazy_graph_images.contains_key(candidate)
+                        && !self.decoded_image_lru.iter().any(|(k, ..)| k == candidate)
+                });
+                cached
+            } else {
+                cached
+            };
+            if let Some((image, native_bitmap_format, auxiliary_pair)) = cached {
                 let dimensions = (image.width, image.height);
                 self.graph_image_formats
                     .insert(key.clone(), native_bitmap_format);
@@ -3479,13 +3499,15 @@ impl RuntimeTraceApi {
             surface.resource_id = Some(target_id);
             self.graph_surfaces.insert(target_id, surface);
         }
-        #[cfg(target_os = "vita")]
+        #[cfg(any(target_os = "vita", target_os = "android"))]
         let cacheable_archive = self.graph_bitmap_unblend_color == 0
             && !resource_name.contains('/')
             && !key.starts_with("runtime:")
             && key.contains(':');
+        #[cfg(target_os = "android")]
+        let cacheable_archive = cacheable_archive && ui_preload::eligible(archive_name, resource_name);
         self.store_graph_image(key.clone(), image);
-        #[cfg(target_os = "vita")]
+        #[cfg(any(target_os = "vita", target_os = "android"))]
         if cacheable_archive {
             self.immutable_archive_image_keys.insert(key);
         }
@@ -7974,16 +7996,32 @@ impl RuntimeTraceApi {
         if source == destination {
             return self.resource_image_region(source).is_some();
         }
-        let Some(mut image) = self.graph_bitmap_image(source) else {
+        let key = format!("runtime:bitmap:{destination}");
+        // Keep independent pixels, but reuse the destination allocation for
+        // repeated same-size clones. Never remove a backing aliased by source.
+        let reuse = self.resource_image_region(source).is_some_and(|(src, rect)| {
+            src != key && self.graph_images.get(src).is_some_and(|im| {
+                rect.x == 0.0 && rect.y == 0.0 && rect.width == im.width as f32
+                    && rect.height == im.height as f32
+                    && self.graph_images.get(&key).is_some_and(|dst| dst.rgba.len() == im.rgba.len())
+            })
+        });
+        let mut old = if reuse { self.graph_images.remove(&key) } else { None };
+        let Some(src) = self.graph_bitmap_image_cow(source) else {
+            if let Some(dst) = old { self.graph_images.insert(key, dst); }
             return false;
         };
-        if let Some((width, height)) = self.bitmap_dimensions.get(&source).copied()
-            && (image.width, image.height) != (width, height)
+        let image = if let Some((width, height)) = self.bitmap_dimensions.get(&source).copied()
+            && (src.width, src.height) != (width, height)
         {
-            image = fit_decoded_image_canvas(&image, width, height);
-        }
+            fit_decoded_image_canvas(&src, width, height)
+        } else if let Some(mut dst) = old.take() {
+            dst.width = src.width;
+            dst.height = src.height;
+            dst.rgba.clone_from(&src.rgba);
+            dst
+        } else { src.into_owned() };
         let dimensions = (image.width, image.height);
-        let key = format!("runtime:bitmap:{destination}");
         self.store_graph_image(key.clone(), image);
         self.graph_resources
             .insert(destination, RuntimeGraphResource::whole(key));
@@ -8023,7 +8061,7 @@ impl RuntimeTraceApi {
     }
 
     fn retain_surface_backing(&mut self, surface_id: i32, bitmap_id: i32) -> bool {
-        let Some(source) = self.graph_bitmap_image(bitmap_id) else {
+        let Some(source) = self.graph_bitmap_image_cow(bitmap_id) else {
             return false;
         };
         // sub_42B2A0 clears the window's back bitmap (window size) and copies
@@ -23558,47 +23596,6 @@ pub fn current_native_call_diagnostic() -> Option<(u8, u16)> {
     (value != 0).then(|| ((value >> 16) as u8, value as u16))
 }
 impl ethornell_vm::SysApi for RuntimeTraceApi {
-    /// YukiHub: drive the BCS shadow interpreter from the VM's decoded script
-    /// loads. Android builds cannot set ETHORNELL_SCENARIO_SHADOW, and archive
-    /// scripts never pass through `load_file_bytes`, so this is the only place
-    /// where every story script becomes visible.
-    fn note_scenario_file(&mut self, file: &str, bytes: &[u8]) {
-        tracing::info!(
-            file,
-            bytes = bytes.len(),
-            head = %String::from_utf8_lossy(&bytes[..bytes.len().min(24)]),
-            "note_scenario_file"
-        );
-        if ethornell_script::bcs::parse_bcs(bytes).is_none() {
-            tracing::info!(file, "note_scenario_file not bcs");
-            return;
-        }
-        let lower = file.to_ascii_lowercase();
-        // The engine starts a route by executing `setupforepisode._bs`; the
-        // story script itself (`AC3_xx`) is only reached from there.
-        let story = lower.starts_with("ac3_") || lower.contains("setupforepisode");
-        let playback_done = self
-            .scenario_playback
-            .as_ref()
-            .map(|playback| playback.is_completed())
-            .unwrap_or(true);
-        if story {
-            if playback_done {
-                if self.title_ui_active && self.title_scenario_requested {
-                    self.depart_title_ui_for_scenario(file);
-                }
-                self.scenario_bootstrapped = false;
-                self.start_scenario_playback("<bcs>", file, bytes);
-            }
-            return;
-        }
-        if let Some(playback) = self.scenario_playback.as_mut()
-            && playback.append_bcs(bytes).is_some()
-        {
-            self.scenario_loaded_scripts.insert(file.to_string());
-        }
-    }
-
     fn allow_direct_filesystem_fallback(&self) -> bool {
         !self.host.enabled
     }
@@ -23817,16 +23814,11 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             found = bytes.is_some(),
             "LoadFileBytes"
         );
-        // YukiHub: the shadow BCS interpreter used to be a PC-debug feature
-        // behind ETHORNELL_SCENARIO_SHADOW=1, so Android builds never executed
-        // scenario scripts at all. Enable it by default (opt out with 0) and
-        // start playback on the first story script the game loads, because this
-        // game loads its system scripts as `makerlogo`/`framework._bs` instead
-        // of the `main` name the original gate expected.
+        // The game interprets BCS in scrmain._bp. Shadow playback is diagnostic only.
         let shadow_enabled = std::env::var("ETHORNELL_SCENARIO_SHADOW")
             .ok()
             .as_deref()
-            != Some("0");
+            == Some("1");
         let scenario_bytes = bytes.as_deref();
         if shadow_enabled
             && let Some(bytes) = scenario_bytes
@@ -24322,6 +24314,17 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             ),
         }
         ok
+    }
+
+    #[cfg(fd_policy)]
+    fn read_user_file_prefix(&mut self, path: &str, prefix: &mut [u8]) -> Option<usize> {
+        if let Some(policy) = file_policy::active() {
+            return policy.read_user_prefix(path, prefix).ok();
+        }
+        let bytes = self.read_user_file_bytes(path)?;
+        let n = prefix.len().min(bytes.len());
+        prefix[..n].copy_from_slice(&bytes[..n]);
+        Some(bytes.len())
     }
 
     fn read_user_file_bytes(&mut self, path: &str) -> Option<Vec<u8>> {

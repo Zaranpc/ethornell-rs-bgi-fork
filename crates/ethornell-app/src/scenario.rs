@@ -224,6 +224,14 @@ impl ScenarioPlayback {
             {
                 return Some((index, found.addr));
             }
+            if let Some(found) = loaded
+                .program
+                .subs
+                .iter()
+                .find(|candidate| candidate.name == symbol)
+            {
+                return Some((index, found.addr));
+            }
         }
         None
     }
@@ -239,13 +247,35 @@ impl ScenarioPlayback {
         let pending = self.awaiting_external_script.take()?;
         let mut next = Self::from_program(program)?;
         if let Some(symbol) = pending.symbol.as_deref() {
+            // Prefer the resolver-table symbol, then fall back to the script
+            // header function table (`subs`), which is also addressable by
+            // name in these builds. When neither matches, run from the entry
+            // instruction instead of dropping the transfer entirely.
             let address = next
                 .program
                 .symbols
                 .iter()
                 .find(|candidate| candidate.name == symbol)
-                .map(|candidate| candidate.addr)?;
-            next.pc = next.address_to_pc.get(&address).copied()?;
+                .map(|candidate| candidate.addr)
+                .or_else(|| {
+                    next.program
+                        .subs
+                        .iter()
+                        .find(|candidate| candidate.name == symbol)
+                        .map(|candidate| candidate.addr)
+                });
+            match address.and_then(|address| next.address_to_pc.get(&address).copied()) {
+                Some(pc) => next.pc = pc,
+                None => {
+                    tracing::warn!(
+                        symbol,
+                        subs = next.program.subs.len(),
+                        symbols = next.program.symbols.len(),
+                        "BCS transfer symbol missing; starting at script entry"
+                    );
+                    next.pc = 0;
+                }
+            }
         }
         if pending.transfer == ScriptTransfer::Call {
             self.external_call_stack.push(ExternalBcsFrame {
@@ -299,6 +329,7 @@ impl ScenarioPlayback {
             }
 
             if self.completed {
+
                 return (None, input_consumed);
             }
 
