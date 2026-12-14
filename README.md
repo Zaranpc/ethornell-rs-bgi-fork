@@ -1,94 +1,87 @@
 # ethornell-rs-bgi
 
-**Ethornell / BURIKO General Interpreter（BGI）引擎的社区分支**，用于让 BGI 视觉小说在 Android 上运行。
+**Ethornell / BURIKO General Interpreter（BGI）引擎的社区分支**，用于让 BGI 视觉小说在 Android 与桌面端运行。
 
 > **这不是原版引擎，也不是官方分支。**
 > - 上游项目：[xmoezzz/ethornell-rs](https://github.com/xmoezzz/ethornell-rs)（MPL-2.0）——BGI 引擎的 Rust 重实现；
 > - BGI 原引擎由 **BURIKO（Buriko General Interpreter / Ethornell）** 开发；
 > - 本仓库是对上述重实现的社区分支，保留上游全部版权与许可证声明，修改文件仍按 **MPL-2.0** 提供。
 
-![巧可甜恋3 标题画面（Android 实机）](images/amachoco3-title.jpg)
+## 实机截图（Android · 《巧可甜恋3》）
 
-*《巧可甜恋3》（Amairo Chocolata 3，BGI 1.678）通过 YukiHub Plus 的 BGI 宿主在 Android 实机上运行到标题画面。
-当前“标题 → 选择分支 → 进入剧本”仍受下方已知问题影响。*
+以下截图全部来自 Android 真机，由 **[YukiHub Plus](https://github.com/Zaranpc/YukiHub-Plus)**
+通过本分支构建的 `libethornell_mobile.so` 运行《巧可甜恋3》（BGI 1.678）：
+
+![标题画面](images/ac3-android-title.jpg)
+
+*标题画面。*
+
+![数据读取（存读档）界面](images/ac3-android-dataload.jpg)
+
+*数据读取：缩略图、日期、对白摘要、自动存档/数据锁定状态正常。*
+
+![おまけ（CG/背景鉴赏）](images/ac3-android-omake.jpg)
+
+*おまけ鉴赏：背景/CG 缩略图网格、分类与分页正常。*
+
+**修复状态：已完成。** 标题 → 路线选择 → 剧情对白 → 存读档 → 鉴赏，
+整条链路已在 Android 真机与 Windows 桌面端分别验证。
 
 ## 这个分支解决什么
 
-上游 ethornell-rs 以桌面端为主。本分支补上 Android 宿主与 BGI 1.678 的兼容性，
-目的是让 **[YukiHub Plus](https://github.com/Zaranpc/YukiHub-Plus) 的 BGI 入口能够完整运行《巧可甜恋》系列**，
-尤其是《巧可甜恋3》（Amairo Chocolata 3，BGI 1.678）——它在 Android 上会卡在
-“标题 → 选择分支 → 进入剧本”这一步。
+上游 ethornell-rs 以桌面端为主，且对 BGI 1.678 的脚本注册方式假设了 1.622 的布局。
+本分支补上 Android 宿主与 BGI 1.678 的兼容性，目标是让
+**[YukiHub Plus](https://github.com/Zaranpc/YukiHub-Plus) 的 BGI 入口能够完整运行《巧可甜恋》系列**，
+尤其是《巧可甜恋3》。
 
-## 本分支相对上游的修改
+## 已修复的关键问题
 
-### Android 宿主
+### 1. 选择路线后返回标题（已修复）
 
-- 新增 C ABI `ethornell_android_*`（init / create / step / input / pause / surface /
-  detach / event / diagnostics），由 Java 宿主驱动帧循环；
-- 音频经 oboe/cpal，触摸与键盘输入按 Windows VK 语义映射；
-- 看门狗阶段、最近原生调用、引擎日志落盘（写入宿主指定的用户根目录）。
+**现象**：标题 → 选择路线（みくりアフター 等）→ 画面淡出并返回标题，无法进入剧情。
 
-### 存储策略（`ethornell-app::file_policy`）
+**根因**：路线名由上游脚本函数返回，存放在调用方栈帧中；解释器在复用帧内存时把这段
+内存清零，游戏随后读到空文件名，判定进入剧本失败并退回标题。
 
-- Android 上游戏目录只读：存档、配置、诊断写入用户私有覆盖层（`bgi-user/`）；
-- 大小写不敏感的目录索引，未命中的文件查询不触盘（FUSE 上存档槽扫描不再逐项 `openat`）；
-- 写/重命名/删除/建目录后精确失效；相对描述符访问，避免符号链接逃逸。
+**修复**：帧指针调整时不再清零复用区（与 PC 行为一致，仅做边界校验），
+并补充对应的回归测试，确保返回的路线名在帧复用后仍然有效。
 
-### BGI 1.678 兼容修复
+### 2. BCS 剧本标签与扩展指令（已修复）
+
+- **F7 标签表**：此前只接受 `__` 前缀，导致 `AC3_01mikuri_a` 等正常标签被丢弃；
+  现在接受标识符形式的标签，并排除诊断文本；
+- **扩展指令 `0x40E`**：该作脚本使用了超出标准分派范围的指令，现单独允许并保持后续解析对齐；
+- 移除了无操作数指令的逐条警告，避免日志噪声掩盖真正的问题。
+
+### 3. 其它 BGI 1.678 兼容修复
 
 - **脚本函数表**：按游戏实际打开的 `RecordTableOpen(1832, 8)` 学习 slot，不再假设 1.622 的地址
   1768（本作 1768 是无关标志位），并提供引擎自建表兜底；
-- **脚本索引**：函数描述符的 `script_index` 改为按注册顺序生成（旧全局地址在本作无效）；
-- **跨脚本函数调用**：`RecordTableFetch` 支持在相同记录长度的表之间按名字查找；
+- **脚本索引**：函数描述符的 `script_index` 改为按注册顺序生成；
+- **跨脚本调用**：`RecordTableFetch` 支持在相同记录长度的表之间按名字查找；
 - **双位图转场**：`GraphConfigureSpriteDualBitmap` 允许 4:3 画布（1920×1440）与 16:9 窗口截图
-  （1920×1080）尺寸不同，缩放次图后继续，而不是让脚本致命退出；
-- **剧本播放**：影子 BCS 解释器可由 VM 解码后的 `.bcs` 载入驱动，库脚本保持可寻址，
-  以便 `resolve`/`call` 进入。
+  （1920×1080）尺寸不同，缩放次图后继续，而不是让脚本致命退出。
 
-## 当前已知问题（2026-12）
+## 性能优化（Android）
 
-### 1. 《巧可甜恋3》：选择分支后返回标题，无法进入剧本（严重）
+- **GPU 合批**：合并相邻且渲染状态一致的四边形，减少管线、采样与裁剪状态切换；
+- **文字纹理保留**：近期使用过的文字纹理缓存复用（有界：128 条 / 8 MiB 空闲存储）；
+- **静态画面**：画面无变化时跳过重复 GPU 提交，保留周期刷新与表面丢失后的重试；
+- **存档读取**：配置槽先读取 64 字节头并通过同一描述符校验长度；目录索引复用，保留覆盖层
+  与失效语义；
+- **位图内存复用**：同尺寸克隆复用既有分配，减少整块复制与清零；
+- **裁剪优化**：整行裁剪走连续拷贝，避免逐行小拷贝。
 
-**现象**：从标题进入分支选择菜单（みくりアフター 等），点击任意分支后画面淡出并重新回到标题，
-无法进入剧情，游戏并未崩溃。
+## 当前已知限制
 
-**日志证据**（YukiHub 的 `yukihub_ethornell.log`）：
-
-```
-FileExists data01xxx.arc AC3_01mikuri exists=true
-ScenarioLoadedFilePreprocess script_name="setupforepisode._bs" bytes=730
-ScenarioFunctionTable slot=1832 handle=31 open=true subs=1
-ScenarioFunctionRegistered name="_TakeOverBG" ...
-# 之后 scrmain._bp 反复循环：
-81:0F IsMainWindowMinimized / 80:8A SetReadFlagRange /
-80:17 QueryConfiguredInputGate / 80:8B QueryReadFlagBit
-# 约 5 秒后：
-FreeProgram Program(sysprg.arc:episode._bp)   → 重建标题
-```
-
-**已确认**：函数表（slot 1832）与库脚本注册都成功，剧本名解析（大小写、`data01xxx.arc`
-通配归档）也正常；失败点在于 **VM 尚未执行 `setupforepisode._bs` 里的 BCS 代码**，
-没有出现 `BCS code call target` 记录，BP 侧的消息等待循环等不到剧本推进，随后主动放弃并回到标题。
-
-**根因**：BP 解释器可以通过函数表取到 BCS 函数描述符，但 VM 缺少“把控制权交给 BCS 解释器”
-的执行入口；影子剧本播放器需要由 `setupforepisode._bs` 的载入来启动，当前尚未接通。
-
-**状态**：修复中。欢迎附日志反馈。
-
-### 2. EVB 新容器未实现（中等）
-
-本作 `ev.arc` / `mov.arc` / `text.arc` / `ui.arc`（约 1.14GB）使用 `EVB\0` 容器，
-当前只支持 `BURIKO ARC20` 归档，EVB 内的资源不可见。`StringsDB` 等少量查询会返回不存在
-（原版同样如此，不影响标题与菜单）。
-
-### 3. 其他
-
-- 影片仅 MPEG；SWF/WMV/BMV/MP4/IME/CDDA 未实现；
+- `ev/mov/text/ui` 使用 EVB 新容器，暂未实现，EVB 内资源不可见；
+- 影片仅支持 MPEG；SWF/WMV/BMV/MP4/IME/CDDA 未实现；
+- `StringsDB` 等少量查询会返回不存在（原版同样如此，不影响标题与菜单）；
 - 部分字体未安装时会回退到替代字体。
 
 ## 如何反馈日志
 
-1. 复现问题（例如：标题 → 选择分支 → 回标题）；
+1. 复现问题；
 2. 等 5～10 秒，让日志把引擎内部记录镜像进公开日志；
 3. 取出日志 `yukihub_ethornell.log`：它写在**你配置的扫描根目录**下（取包含该游戏路径的最长扫描根，
    例如扫描根 `/storage/emulated/0/Galgame` 时文件就是该目录下的 `yukihub_ethornell.log`；
@@ -98,6 +91,7 @@ FreeProgram Program(sysprg.arc:episode._bp)   → 重建标题
 日志为追加写入、每行带时间戳；其中 `[ENGINE]` 行是引擎内部 tracing 的增量镜像，
 `[WATCH]` 行每 5 秒记录一次引擎阶段，`[PERF]` 行记录超过 500ms 的帧。
 需要更详细的原生调用时可同时提供 `adb logcat -s EthornellActivity` 的输出。
+
 ## 与 YukiHub Plus 的关系
 
 本分支由 [YukiHub Plus](https://github.com/Zaranpc/YukiHub-Plus) 使用：
